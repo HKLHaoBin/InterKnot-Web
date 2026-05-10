@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { useMessage } from "zenless-ui";
 import type { Comment, Discussion } from "~/types/entities";
 import { resolveErrorMessage } from "~/utils/api-error";
+import { readDiscussionDetailSnapshot, writeDiscussionDetailSnapshot } from "~/utils/discussion-detail-cache";
 import { formatTime } from "~/utils/time";
 import { HandThumbUpIcon, StarIcon, ChatBubbleLeftIcon, AtSymbolIcon, FaceSmileIcon, TrashIcon, ChevronLeftIcon, ChevronRightIcon } from "@heroicons/vue/24/outline";
 import { HandThumbUpIcon as HandThumbUpIconSolid } from "@heroicons/vue/24/solid";
@@ -30,6 +31,9 @@ const message = useMessage();
 const discussion = ref<Discussion | null>(null);
 const loading = ref(true);
 const loadError = ref(false);
+
+/** Bumped on each overlay detail load; stale responses must not write UI or storage. */
+const overlayDetailLoadSeq = ref(0);
 
 const comments = ref<Comment[]>([]);
 const commentsCursor = ref("");
@@ -206,41 +210,135 @@ watch(() => props.discussionId, () => {
 });
 
 /* ── 数据加载 ──────────────────────────────────── */
-const loadDiscussion = async () => {
+const persistOverlaySnapshot = (roundSeq?: number) => {
+  if (roundSeq !== undefined && roundSeq !== overlayDetailLoadSeq.value) return;
+  if (!import.meta.client || !discussion.value) return;
+  const id = props.discussionId;
+  if (discussion.value.id !== id) return;
+  writeDiscussionDetailSnapshot({
+    discussionId: id,
+    discussion: discussion.value,
+    comments: comments.value,
+    commentsCursor: commentsCursor.value,
+    commentsHasNext: commentsHasNext.value,
+  });
+};
+
+/** Restore detail + comments from sessionStorage (same key as full discussion page). */
+const tryHydrateFromCache = (id: string): boolean => {
+  if (!import.meta.client || !id) return false;
+  const snap = readDiscussionDetailSnapshot(id);
+  if (snap === null) return false;
+  discussion.value = snap.discussion;
+  comments.value = [...snap.comments];
+  commentsCursor.value = snap.commentsCursor;
+  commentsHasNext.value = snap.commentsHasNext;
+  loading.value = false;
+  loadError.value = false;
+  if (discussion.value?.title) {
+    discussionModal.setTitle(discussion.value.title);
+  }
+  return true;
+};
+
+const recordView = async (articleId: string, roundSeq: number) => {
+  if (!articleId) return;
   try {
-    discussion.value = await api.getDiscussion(props.discussionId);
-    if (discussion.value?.title) {
-      discussionModal.setTitle(discussion.value.title);
+    const views = await api.recordArticleView(articleId);
+    if (roundSeq !== overlayDetailLoadSeq.value) return;
+    if (props.discussionId !== articleId) return;
+    if (discussion.value?.id !== articleId) return;
+    if (typeof views === "number") {
+      discussion.value.views = views;
     }
-  } catch (err) {
-    loadError.value = true;
-    message.error(resolveErrorMessage(err, "获取帖子详情失败"));
+  } catch {
+  }
+};
+
+const refreshOverlayDetail = async (opts?: { silent?: boolean }) => {
+  const silent = opts?.silent === true;
+  const id = props.discussionId;
+  if (!id) return;
+
+  const seq = ++overlayDetailLoadSeq.value;
+  const isStale = () => seq !== overlayDetailLoadSeq.value;
+
+  if (!silent) {
+    loading.value = true;
+    loadError.value = false;
+  } else {
+    loading.value = false;
+  }
+
+  try {
+    if (silent) {
+      try {
+        const [d, cPage] = await Promise.all([
+          api.getDiscussion(id),
+          api.getComments(id, ""),
+        ]);
+        if (isStale() || props.discussionId !== id) return;
+        discussion.value = d;
+        comments.value = [...cPage.nodes];
+        commentsCursor.value = cPage.endCursor;
+        commentsHasNext.value = cPage.hasNextPage;
+        if (d.title) {
+          discussionModal.setTitle(d.title);
+        }
+        await recordView(id, seq);
+        if (isStale() || props.discussionId !== id) return;
+        persistOverlaySnapshot(seq);
+      } catch (err) {
+        if (!isStale()) {
+          message.error(resolveErrorMessage(err, "刷新失败"));
+        }
+      }
+    } else {
+      try {
+        const [d, cPage] = await Promise.all([
+          api.getDiscussion(id),
+          api.getComments(id, ""),
+        ]);
+        if (isStale() || props.discussionId !== id) return;
+        discussion.value = d;
+        comments.value = [...cPage.nodes];
+        commentsCursor.value = cPage.endCursor;
+        commentsHasNext.value = cPage.hasNextPage;
+        if (d.title) {
+          discussionModal.setTitle(d.title);
+        }
+        await recordView(id, seq);
+        if (isStale() || props.discussionId !== id) return;
+        persistOverlaySnapshot(seq);
+      } catch (err) {
+        if (isStale()) return;
+        loadError.value = true;
+        message.error(resolveErrorMessage(err, "加载失败"));
+      }
+    }
+  } finally {
+    if (!silent && seq === overlayDetailLoadSeq.value) {
+      loading.value = false;
+    }
   }
 };
 
 const loadComments = async () => {
   if (commentsLoading.value || !commentsHasNext.value) return;
+  const seqAtStart = overlayDetailLoadSeq.value;
+  const id = props.discussionId;
   commentsLoading.value = true;
   try {
-    const page = await api.getComments(props.discussionId, commentsCursor.value);
+    const page = await api.getComments(id, commentsCursor.value);
+    if (seqAtStart !== overlayDetailLoadSeq.value || id !== props.discussionId) return;
     comments.value.push(...page.nodes);
     commentsCursor.value = page.endCursor;
     commentsHasNext.value = page.hasNextPage;
+    persistOverlaySnapshot();
   } catch (err) {
     message.error(resolveErrorMessage(err, "获取评论失败"));
   } finally {
     commentsLoading.value = false;
-  }
-};
-
-const recordView = async () => {
-  if (!discussion.value?.id) return;
-  try {
-    const views = await api.recordArticleView(discussion.value.id);
-    if (typeof views === "number") {
-      discussion.value.views = views;
-    }
-  } catch {
   }
 };
 
@@ -305,6 +403,7 @@ const sendComment = async () => {
     if (discussion.value) {
       discussion.value.commentsCount = (discussion.value.commentsCount ?? 0) + 1;
     }
+    persistOverlaySnapshot();
     message.success(isReply ? "回复发送成功" : "评论发送成功");
   } catch (err) {
     message.error(resolveErrorMessage(err, "发送失败"));
@@ -323,6 +422,7 @@ const likeArticle = async () => {
     const result = await api.toggleLike("article", discussion.value.id);
     discussion.value.liked = result.liked;
     discussion.value.likesCount = result.likesCount;
+    persistOverlaySnapshot();
     message.success(result.liked ? "已点赞" : "已取消点赞");
   } catch (err) {
     message.error(resolveErrorMessage(err, "点赞失败"));
@@ -394,6 +494,7 @@ const likeComment = async (comment: Comment) => {
     const result = await api.toggleLike("comment", comment.id);
     comment.liked = result.liked;
     comment.likesCount = result.likesCount;
+    persistOverlaySnapshot();
   } catch (err) {
     message.error(resolveErrorMessage(err, "评论点赞失败"));
   }
@@ -408,6 +509,7 @@ const likeReply = async (reply: Comment["replies"][number]) => {
     const result = await api.toggleLike("comment", reply.id);
     reply.liked = result.liked;
     reply.likesCount = result.likesCount;
+    persistOverlaySnapshot();
   } catch (err) {
     message.error(resolveErrorMessage(err, "回复点赞失败"));
   }
@@ -422,6 +524,7 @@ const handleDeleteComment = async (comment: Comment) => {
     if (discussion.value) {
       discussion.value.commentsCount = Math.max(0, (discussion.value.commentsCount ?? 0) - 1 - (comment.replies?.length ?? 0));
     }
+    persistOverlaySnapshot();
     message.success("评论已删除");
   } catch (err) {
     message.error(resolveErrorMessage(err, "删除评论失败"));
@@ -437,6 +540,7 @@ const handleDeleteReply = async (reply: Comment["replies"][number], parentCommen
     if (discussion.value) {
       discussion.value.commentsCount = Math.max(0, (discussion.value.commentsCount ?? 0) - 1);
     }
+    persistOverlaySnapshot();
     message.success("回复已删除");
   } catch (err) {
     message.error(resolveErrorMessage(err, "删除回复失败"));
@@ -466,28 +570,37 @@ const onKeyDown = (e: KeyboardEvent) => {
 
 /* ── 当 discussionId 变化时重新加载 ─────────────── */
 const resetAndLoad = async () => {
-  discussion.value = null;
-  comments.value = [];
-  commentsCursor.value = "";
-  commentsHasNext.value = true;
+  const id = props.discussionId;
+  if (!id) {
+    loading.value = false;
+    return;
+  }
   loadError.value = false;
   newComment.value = "";
   commentInputFocused.value = false;
   replyTarget.value = null;
-  loading.value = true;
   if (scrollRef.value) {
     scrollRef.value.scrollTop = 0;
   }
-  await loadDiscussion();
-  await Promise.all([recordView(), loadComments()]);
-  loading.value = false;
+
+  const had = import.meta.client && id ? tryHydrateFromCache(id) : false;
+  if (!had) {
+    discussion.value = null;
+    comments.value = [];
+    commentsCursor.value = "";
+    commentsHasNext.value = true;
+    loading.value = true;
+  } else {
+    loading.value = false;
+  }
+  await refreshOverlayDetail({ silent: had });
 };
 
 watch(
   () => props.discussionId,
   (newId, oldId) => {
     if (newId && newId !== oldId) {
-      resetAndLoad();
+      void resetAndLoad();
     }
   },
 );
@@ -499,10 +612,12 @@ watch(newComment, () => {
 onMounted(async () => {
   window.addEventListener("keydown", onKeyDown);
   preloadGallery();
-  loading.value = true;
-  await loadDiscussion();
-  await Promise.all([recordView(), loadComments()]);
-  loading.value = false;
+  if (!props.discussionId) {
+    loading.value = false;
+    return;
+  }
+  const had = import.meta.client ? tryHydrateFromCache(props.discussionId) : false;
+  await refreshOverlayDetail({ silent: had });
 });
 
 onBeforeUnmount(() => {

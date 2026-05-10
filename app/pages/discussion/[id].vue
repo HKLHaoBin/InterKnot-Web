@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useMessage } from "zenless-ui";
 import type { Comment, Discussion } from "~/types/entities";
 import { resolveErrorMessage } from "~/utils/api-error";
+import { readDiscussionDetailSnapshot, writeDiscussionDetailSnapshot } from "~/utils/discussion-detail-cache";
 import { formatTime } from "~/utils/time";
 import { HandThumbUpIcon, StarIcon, ChatBubbleLeftIcon, AtSymbolIcon, FaceSmileIcon, TrashIcon } from "@heroicons/vue/24/outline";
 import { HandThumbUpIcon as HandThumbUpIconSolid } from "@heroicons/vue/24/solid";
@@ -22,6 +23,9 @@ const message = useMessage();
 const discussion = ref<Discussion | null>(null);
 const loading = ref(true);
 const loadError = ref(false);
+
+/** Bumped on each full detail load; stale responses must not write UI or storage. */
+const discussionDetailLoadSeq = ref(0);
 
 const comments = ref<Comment[]>([]);
 const commentsCursor = ref("");
@@ -65,27 +69,123 @@ const openCoverPreview = () => {
 };
 
 /* ── 数据加载 ──────────────────────────────────── */
-const loadDiscussion = async () => {
-  loading.value = true;
+const persistDiscussionSnapshot = (roundSeq?: number) => {
+  if (roundSeq !== undefined && roundSeq !== discussionDetailLoadSeq.value) return;
+  if (!import.meta.client || !discussion.value) return;
+  const id = discussionId.value;
+  if (discussion.value.id !== id) return;
+  writeDiscussionDetailSnapshot({
+    discussionId: id,
+    discussion: discussion.value,
+    comments: comments.value,
+    commentsCursor: commentsCursor.value,
+    commentsHasNext: commentsHasNext.value,
+  });
+};
+
+/** Restore detail + comments; returns true if a snapshot was applied (including empty comments). */
+const tryHydrateFromCache = (id: string): boolean => {
+  if (!import.meta.client || !id) return false;
+  const snap = readDiscussionDetailSnapshot(id);
+  if (snap === null) return false;
+  discussion.value = snap.discussion;
+  comments.value = [...snap.comments];
+  commentsCursor.value = snap.commentsCursor;
+  commentsHasNext.value = snap.commentsHasNext;
+  loading.value = false;
   loadError.value = false;
-  try {
-    discussion.value = await api.getDiscussion(discussionId.value);
-  } catch (err) {
-    loadError.value = true;
-    message.error(resolveErrorMessage(err, "获取帖子详情失败"));
-  } finally {
+  commentsInitialLoading.value = false;
+  return true;
+};
+
+const refreshDiscussionDetail = async (opts?: { silent?: boolean }) => {
+  const silent = opts?.silent === true;
+  const id = discussionId.value;
+  if (!id) return;
+
+  const seq = ++discussionDetailLoadSeq.value;
+  const isStale = () => seq !== discussionDetailLoadSeq.value;
+
+  if (!silent) {
+    loading.value = true;
+    loadError.value = false;
+    pageDataLoading.claim();
+  } else {
     loading.value = false;
+  }
+
+  try {
+    if (silent) {
+      try {
+        const [d, cPage] = await Promise.all([
+          api.getDiscussion(id),
+          api.getComments(id, ""),
+        ]);
+        if (isStale() || discussionId.value !== id) return;
+        discussion.value = d;
+        comments.value = [...cPage.nodes];
+        commentsCursor.value = cPage.endCursor;
+        commentsHasNext.value = cPage.hasNextPage;
+        commentsInitialLoading.value = false;
+        await recordView(id, seq);
+        if (isStale() || discussionId.value !== id) return;
+        persistDiscussionSnapshot(seq);
+      } catch (err) {
+        if (!isStale()) {
+          message.error(resolveErrorMessage(err, "刷新失败"));
+        }
+      }
+    } else {
+      try {
+        const d = await api.getDiscussion(id);
+        if (isStale()) return;
+        discussion.value = d;
+        try {
+          const [, cPage] = await Promise.all([recordView(id, seq), api.getComments(id, "")]);
+          if (isStale() || discussionId.value !== id) return;
+          comments.value = [...cPage.nodes];
+          commentsCursor.value = cPage.endCursor;
+          commentsHasNext.value = cPage.hasNextPage;
+        } catch (e) {
+          if (!isStale()) {
+            message.error(resolveErrorMessage(e, "获取评论失败"));
+          }
+          comments.value = [];
+          commentsCursor.value = "";
+          commentsHasNext.value = true;
+        }
+        commentsInitialLoading.value = false;
+        persistDiscussionSnapshot(seq);
+      } catch (err) {
+        if (isStale()) return;
+        loadError.value = true;
+        message.error(resolveErrorMessage(err, "获取帖子详情失败"));
+      } finally {
+        if (seq === discussionDetailLoadSeq.value) {
+          commentsInitialLoading.value = false;
+        }
+      }
+    }
+  } finally {
+    if (!silent && seq === discussionDetailLoadSeq.value) {
+      loading.value = false;
+      pageDataLoading.finish();
+    }
   }
 };
 
 const loadComments = async () => {
   if (commentsLoading.value || !commentsHasNext.value) return;
+  const seqAtStart = discussionDetailLoadSeq.value;
+  const id = discussionId.value;
   commentsLoading.value = true;
   try {
-    const page = await api.getComments(discussionId.value, commentsCursor.value);
+    const page = await api.getComments(id, commentsCursor.value);
+    if (seqAtStart !== discussionDetailLoadSeq.value || id !== discussionId.value) return;
     comments.value.push(...page.nodes);
     commentsCursor.value = page.endCursor;
     commentsHasNext.value = page.hasNextPage;
+    persistDiscussionSnapshot();
   } catch (err) {
     message.error(resolveErrorMessage(err, "获取评论失败"));
   } finally {
@@ -94,10 +194,13 @@ const loadComments = async () => {
   }
 };
 
-const recordView = async () => {
-  if (!discussion.value?.id) return;
+const recordView = async (articleId: string, roundSeq: number) => {
+  if (!articleId) return;
   try {
-    const views = await api.recordArticleView(discussion.value.id);
+    const views = await api.recordArticleView(articleId);
+    if (roundSeq !== discussionDetailLoadSeq.value) return;
+    if (discussionId.value !== articleId) return;
+    if (discussion.value?.id !== articleId) return;
     if (typeof views === "number") {
       discussion.value.views = views;
     }
@@ -166,6 +269,7 @@ const sendComment = async () => {
     if (discussion.value) {
       discussion.value.commentsCount = (discussion.value.commentsCount ?? 0) + 1;
     }
+    persistDiscussionSnapshot();
     message.success(isReply ? "回复发送成功" : "评论发送成功");
   } catch (err) {
     message.error(resolveErrorMessage(err, "发送失败"));
@@ -240,6 +344,7 @@ const likeArticle = async () => {
     const result = await api.toggleLike("article", discussion.value.id);
     discussion.value.liked = result.liked;
     discussion.value.likesCount = result.likesCount;
+    persistDiscussionSnapshot();
     message.success(result.liked ? "已点赞" : "已取消点赞");
   } catch (err) {
     message.error(resolveErrorMessage(err, "点赞失败"));
@@ -255,6 +360,7 @@ const likeComment = async (comment: Comment) => {
     const result = await api.toggleLike("comment", comment.id);
     comment.liked = result.liked;
     comment.likesCount = result.likesCount;
+    persistDiscussionSnapshot();
   } catch (err) {
     message.error(resolveErrorMessage(err, "评论点赞失败"));
   }
@@ -269,6 +375,7 @@ const likeReply = async (reply: Comment["replies"][number]) => {
     const result = await api.toggleLike("comment", reply.id);
     reply.liked = result.liked;
     reply.likesCount = result.likesCount;
+    persistDiscussionSnapshot();
   } catch (err) {
     message.error(resolveErrorMessage(err, "回复点赞失败"));
   }
@@ -283,6 +390,7 @@ const handleDeleteComment = async (comment: Comment) => {
     if (discussion.value) {
       discussion.value.commentsCount = Math.max(0, (discussion.value.commentsCount ?? 0) - 1 - (comment.replies?.length ?? 0));
     }
+    persistDiscussionSnapshot();
     message.success("评论已删除");
   } catch (err) {
     message.error(resolveErrorMessage(err, "删除评论失败"));
@@ -298,6 +406,7 @@ const handleDeleteReply = async (reply: Comment["replies"][number], parentCommen
     if (discussion.value) {
       discussion.value.commentsCount = Math.max(0, (discussion.value.commentsCount ?? 0) - 1);
     }
+    persistDiscussionSnapshot();
     message.success("回复已删除");
   } catch (err) {
     message.error(resolveErrorMessage(err, "删除回复失败"));
@@ -324,14 +433,26 @@ useSeoMeta({
 
 onMounted(async () => {
   preloadGallery();
-  pageDataLoading.claim();
-  try {
-    await loadDiscussion();
-    await Promise.all([recordView(), loadComments()]);
-  } finally {
-    pageDataLoading.finish();
-  }
+  const hadCache = import.meta.client ? tryHydrateFromCache(discussionId.value) : false;
+  await refreshDiscussionDetail({ silent: hadCache });
 });
+
+watch(
+  () => discussionId.value,
+  async (id, prevId) => {
+    if (!import.meta.client || !id || id === prevId) return;
+    const had = tryHydrateFromCache(id);
+    if (!had) {
+      discussion.value = null;
+      comments.value = [];
+      commentsCursor.value = "";
+      commentsHasNext.value = true;
+      commentsInitialLoading.value = true;
+      loadError.value = false;
+    }
+    await refreshDiscussionDetail({ silent: had });
+  },
+);
 
 onBeforeUnmount(() => {
   destroyPreview();
